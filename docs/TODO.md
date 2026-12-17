@@ -121,6 +121,22 @@ copy the SD card's model files to the laptop (the protocol can't read them back)
 - [ ] **G2** (Sat 10:00): ≥ 85 % over 30 throws (T7); otherwise switch to MediaPipe (D15)
 - [ ] **G3** (Sat 14:30): best-of-5 runs unattended 3× in a row; feature freeze
 
+## Direction: strip to a low-level API (2026-12-17, owner)
+
+Owner's call during the first Linux bench session. Not started; recorded here so it isn't lost.
+
+- [ ] **Clean up the firmware so it runs minimally.** `firmware/circuitpython/code.py` has accumulated tech debt: the
+      non-blocking job state machine (pose ramps, countdown, voice holds, relay levels), lazy PCA9685/NeoPixel init and
+      per-command error shaping all live on the board. Decide what genuinely has to be real-time on the XIAO and move the
+      rest up to the server.
+- [ ] **Give the MCP server low-level access to the hand; drop the high-level hand functions.** Any agent should get the
+      raw per-finger/per-channel API (pulse widths) and compose poses itself, rather than calling curated helpers. Today
+      `hand_drive_us` is the low-level path; `hand_pose`/`hand_servo` are the high-level ones to retire. Note that the
+      guards (rude-gesture check, NFR-09 hold watchdog) currently live *only* on the high-level path — decide where they go,
+      or that they go away.
+- [ ] **HuskyLens high-level API stays for now**, pending an audit of what's actually used.
+- [ ] Until this lands, prefer the low-level functions when driving the hand.
+
 ## XIAO RP2040 (firmware, §8.2, §9.2)
 
 - [x] CircuitPython 10.3.2 on the board; `boot.py` enables the `usb_cdc` data port (2026-11-20)
@@ -445,6 +461,11 @@ in chat, no camera switch. Nothing below is worked on before the demo; the items
 - [ ] **The hand has no thumb** (2026-11-21, `hardware-log.md`): the as-built channel map is **CH0 index, CH1 middle, CH2 ring+little**
       (confirmed by eye 2026-11-21). §8.2 says CH0 thumb, CH1 index, CH2 middle, CH3 ring+little. §7/D-thumb, V-7 and the
       rock/paper/scissors poses assume four curling channels
+- [ ] **Calibration removed** (2026-12-17, owner's call): §9.5 and `calibrate_finger` are gone. Fingers map straight onto
+      the MG90S full travel (`OPEN_US`/`CLOSED_US` = 500/2500 µs in `server/hardware.py`): 1 = open = 500, 0 = closed = 2500.
+      No `calibration.json`, no per-finger endpoints. The MCP tool `calibrate_finger` is replaced by `hand_drive_us(finger, us)`
+      (raw pulse width, same 500-2500 range). §9.5, the §9.3 tool list and the "calibrate (§9.5)" step in the build notes all
+      need updating. Verified on the rig: full travel both directions, all three channels
 - [ ] Note the firmware's §9.2 interpretations in the doc: servo `ch` 0–4, `pose` takes 1–5 values from CH0 (`cpy-bridge 0.6`),
       µs clamped to 500–2500, `led`/`countdown` argument shapes, `voice` takes `play_ms` or `rec_ms` (not both), relay polarity
 - [ ] Doc: make HuskyLens firmware ≥ 0.5.1 an explicit requirement (A5, HLO-1), add a "flash the camera" step before G0, record that R9 happened

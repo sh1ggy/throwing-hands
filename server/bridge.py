@@ -215,10 +215,22 @@ class FakeBridge:
         return [bytes.fromhex(h) for h in reply.get("frames", [])]
 
 
+def is_usb_serial(device: str) -> bool:
+    """Does this port name look like a USB serial device? macOS ``cu.usbmodem*``/``tty.usbserial*`` and Linux
+    ``/dev/ttyUSB*`` carry "usb"; Windows is ``COM*``; Linux CDC-ACM (the XIAO) is ``/dev/ttyACM*``, which does not.
+    Built-in ``/dev/ttyS*`` legacy ports are skipped: there are often dozens and each costs a ping timeout."""
+    name = device.rsplit("/", 1)[-1]
+    if name.upper().startswith("COM"):
+        return True
+    if name.startswith("ttyS") and name[4:].isdigit():
+        return False
+    return "usb" in name.lower() or name.startswith("ttyACM")
+
+
 def find_bridge_port() -> str | None:
     """Return the first USB serial port that answers a bridge ping."""
     for p in sorted(list_ports.comports(), key=lambda p: p.device, reverse=True):
-        if "usb" not in p.device.lower() and not p.device.upper().startswith("COM"):
+        if not is_usb_serial(p.device):
             continue
         try:
             with Bridge(p.device) as b:

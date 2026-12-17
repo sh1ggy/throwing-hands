@@ -5,9 +5,9 @@ ring+little (CH2). That is the hand as built (confirmed on the rig 2026-11-21): 
 §8.2's four channels (see TODO "Design-doc issues to resolve"). A legacy 4-value pose [thumb, index, middle,
 ring+little] is still accepted: the thumb is dropped and the middle follows the index, because poses written for
 the two-finger hand held the unfitted middle open, and copying that over would raise a lone middle finger.
-Each value maps through ``calibration.json`` to a pulse width that
-never leaves the calibrated open/closed endpoints (NFR-05). A watchdog relaxes the hand if any finger
-has been held closed for more than ``HOLD_LIMIT_S`` (NFR-09).
+Each value maps straight onto the servo's full travel: 1 = open = ``OPEN_US``, 0 = closed = ``CLOSED_US``
+(NFR-05). There is no per-finger calibration; the fingers are tied directly to the MG90S min/max. A watchdog
+relaxes the hand if any finger has been held closed for more than ``HOLD_LIMIT_S`` (NFR-09).
 
 ``link`` is anything with ``call(cmd, **args) -> dict`` speaking §9.2: ``bridge.Bridge`` on the rig,
 ``bridge.FakeBridge`` without hardware. ``lock`` is shared with the camera, because both talk over the
@@ -16,7 +16,6 @@ same serial port.
 
 from __future__ import annotations
 
-import json
 import platform
 import shutil
 import subprocess
@@ -28,9 +27,10 @@ from typing import Callable
 FINGERS = ["index", "middle", "ring_little"]
 LEGACY_FINGERS = 4          # [thumb, index, middle, ring+little], from before the hand was rebuilt
 HOLD_LIMIT_S = 5.0          # NFR-09
+RELAX_SETTLE_S = 0.45       # full 500->2500 travel on an MG90S, before relax cuts the pulse
 CLOSED_BELOW = 0.5          # a finger value below this counts as "closed" for the hold limit
-RAW_US_RANGE = (500, 2500)  # full servo travel (matches the firmware clamp); calibrate_finger may drive a channel this far
-DEFAULT_CAL = {"open_us": 1000, "closed_us": 2000, "calibrated": False}
+RAW_US_RANGE = (500, 2500)  # full MG90S travel, and the firmware clamp
+OPEN_US, CLOSED_US = RAW_US_RANGE   # fingers map straight onto it: 1 = open = 500 µs, 0 = closed = 2500 µs
 FIRMWARE_LED_COUNT = 16
 
 
@@ -75,8 +75,6 @@ class Hardware:
         self._link_provider = link_provider
         self.simulated = simulated  # software gameplay: no physical hand/LEDs; outputs go to a FakeBridge
         self.lock = lock
-        self.cal_path = data_dir / "calibration.json"
-        self.cal = self._load_cal()
         self.tts = tts
         self.fingers: list[float] | None = None      # last commanded pose, None = relaxed
         self.closed_since: list[float | None] = [None] * len(FINGERS)
@@ -104,22 +102,7 @@ class Hardware:
     def close(self) -> None:
         self._stop.set()
 
-    # ------------------------------------------------------------------ calibration (§9.5)
-    def _load_cal(self) -> list[dict]:
-        try:
-            data = json.loads(self.cal_path.read_text())
-            if len(data) == LEGACY_FINGERS:  # old [thumb, index, middle, ring+little] layout: channels moved, start over
-                raise ValueError("legacy calibration")
-            return [{**DEFAULT_CAL, **data[i]} for i in range(len(FINGERS))]
-        except (OSError, ValueError, KeyError, IndexError, TypeError):
-            return [dict(DEFAULT_CAL) for _ in FINGERS]
-
-    def _save_cal(self) -> None:
-        self.cal_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.cal_path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(self.cal, indent=2))
-        tmp.replace(self.cal_path)
-
+    # ------------------------------------------------------------------ fingers
     def finger_index(self, finger) -> int:
         if isinstance(finger, int) or str(finger).isdigit():
             i = int(finger)
@@ -133,33 +116,37 @@ class Hardware:
             raise HardwareError(f"finger must be 0-{len(FINGERS) - 1} (CH0 index, CH1 middle, CH2 ring+little)")
         return i
 
-    def calibrate(self, finger, open_us: int | None = None, closed_us: int | None = None,
-                  test_us: int | None = None) -> dict:
-        """Set a finger's endpoints, or drive it to a raw pulse width while finding them."""
+    def drive_us(self, finger, us: int) -> dict:
+        """Drive one channel to a raw pulse width, bypassing the normalised 0..1 mapping."""
         i = self.finger_index(finger)
         lo, hi = RAW_US_RANGE
-        for name, v in (("open_us", open_us), ("closed_us", closed_us), ("test_us", test_us)):
-            if v is not None and not lo <= int(v) <= hi:
-                raise HardwareError(f"{name} must be {lo}..{hi} µs")
-        if test_us is not None:
-            self.call("servo", ch=i, us=int(test_us))
-            self.fingers = None  # raw position: no longer a known normalised pose
-        if open_us is not None:
-            self.cal[i]["open_us"] = int(open_us)
-        if closed_us is not None:
-            self.cal[i]["closed_us"] = int(closed_us)
-        if open_us is not None or closed_us is not None:
-            if self.cal[i]["open_us"] == self.cal[i]["closed_us"]:
-                raise HardwareError("open_us and closed_us must differ")
-            self.cal[i]["calibrated"] = True
-            self._save_cal()
-        return {"finger": FINGERS[i], "channel": i, **self.cal[i], "test_us": test_us}
+        if not lo <= int(us) <= hi:
+            raise HardwareError(f"us must be {lo}..{hi} µs")
+        self.call("servo", ch=i, us=int(us))
+        self.fingers = None  # raw position: no longer a known normalised pose
+        return {"finger": FINGERS[i], "channel": i, "us": int(us)}
+
+    def drive_pose_us(self, us, ms: int = 0) -> dict:
+        """Drive several channels to raw pulse widths in ONE firmware command, CH0 upwards. The low-level batch:
+        no 0..1 mapping, no pose guards. ms=0 writes every channel together; ms>0 ramps them in step."""
+        if not isinstance(us, (list, tuple)) or not 1 <= len(us) <= len(FINGERS):
+            raise HardwareError(f"us must be 1..{len(FINGERS)} values (CH0 upwards: {', '.join(FINGERS)})")
+        lo, hi = RAW_US_RANGE
+        vals = []
+        for v in us:
+            v = int(v)
+            if not lo <= v <= hi:
+                raise HardwareError(f"us must be {lo}..{hi} µs, got {v}")
+            vals.append(v)
+        ms = max(0, min(int(ms), 2000))
+        self.call("pose", us=vals, ms=ms)
+        self.fingers = None  # raw positions: no longer a known normalised pose
+        return {"us": vals, "ms": ms, "channels": list(range(len(vals)))}
 
     def to_us(self, fingers: list[float]) -> list[int]:
         out = []
-        for i, v in enumerate(fingers):
-            c = self.cal[i]
-            out.append(int(round(c["closed_us"] + (c["open_us"] - c["closed_us"]) * v)))
+        for v in fingers:
+            out.append(int(round(CLOSED_US + (OPEN_US - CLOSED_US) * v)))
         return out
 
     # ------------------------------------------------------------------ hand
@@ -186,10 +173,22 @@ class Hardware:
         return self.pose(base, ms=150)
 
     def relax(self) -> dict:
+        """Open the hand, then cut the PWM. Dropping the pulse alone does not open anything: the MG90S gear train
+        holds position and the elastic return cord cannot back-drive it, so a bare relax freezes the fingers wherever
+        they were (a fist stays a fist). Relax therefore drives to open first (ms=0, because a ramp is a firmware job
+        that ``relax`` would cancel), waits for the travel, then drops power so the hand rests open and unpowered."""
+        opened = False
+        try:
+            self.call("pose", us=self.to_us([1.0] * len(FINGERS)), ms=0)
+            if not self.simulated:
+                time.sleep(RELAX_SETTLE_S)
+            opened = True
+        except Exception:
+            pass        # link trouble: still cut the PWM below, and let that raise if it also fails
         self.call("relax")
         self.fingers = None
         self.closed_since = [None] * len(FINGERS)
-        return {"relaxed": True}
+        return {"relaxed": True, "opened": opened}
 
     def held_closed_s(self) -> float:
         now = time.monotonic()
@@ -258,4 +257,4 @@ class Hardware:
     def status(self) -> dict:
         return {"hand": "simulated" if self.simulated else "real", "fingers": self.fingers, "relaxed": self.fingers is None, "held_closed_s": round(self.held_closed_s(), 2),
                 "led": self.led, "fill_light": self.relay_on,
-                "calibration": [{"finger": FINGERS[i], **c} for i, c in enumerate(self.cal)]}
+                "travel_us": {"open": OPEN_US, "closed": CLOSED_US}}

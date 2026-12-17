@@ -137,3 +137,21 @@ Facts about the actual devices, as found on the bench. The design doc (`docs/rps
   ring_little]` on CH0–CH2, and the firmware (`cpy-bridge 0.6`, copied to the board) takes 1–5 values in `pose`, from CH0 up.
   The earlier note "`pose` always takes 4 values" no longer holds. Not yet seen moving the hand through the server.
 
+
+## 2026-12-17 (Linux laptop, hand driven through the server)
+
+- **Rig:** XIAO RP2040 (UID `4250304B38353817`, as logged before) on Linux. Two CDC ports: `/dev/ttyACM0` console,
+  **`/dev/ttyACM1` bridge** (`cpy-bridge 0.6`). HuskyLens Pro answers over the bridge at **9600 baud**, 56 learned IDs
+  (stale training; `gesture_set` only maps rock/paper/scissors/nothing).
+- **`find_bridge_port()` fixed for Linux.** It only accepted names containing `usb` (macOS `cu.usbmodem*`) or starting with
+  `COM`, so `/dev/ttyACM*` was never tried and auto-detect returned `None`. New `bridge.is_usb_serial()` also accepts
+  `ttyACM*` and skips legacy `ttyS*` (18 of them here, each a 0.6 s ping timeout). Auto-detect now resolves in 0.38 s.
+- **The hand moved through the server for the first time since the remap** (the open item from 2026-11-21). `hand_pose`,
+  `hand_servo` and `hand_relax` all drive CH0 index / CH1 middle / CH2 ring+little as mapped; each channel moves in isolation.
+  The rude-gesture guard (middle alone open) and the 5 s hold watchdog (NFR-09) both fired correctly.
+- **Calibration removed, full travel adopted** (owner's call). Fingers now map straight onto the MG90S range:
+  1 = open = **500 µs**, 0 = closed = **2500 µs**, no `calibration.json`. Swept 500 ↔ 2500 in both directions, all three
+  channels together and each alone, with the owner watching: **all good at these endpoints, keep them.** `calibrate_finger`
+  is gone; `hand_drive_us(finger, us)` drives a raw pulse width (500–2500) in its place. See TODO "Design-doc issues to resolve".
+- Not run: the relay and the ISD1820 voice (they make sound). `tools/xiao_check.py` still fires both unconditionally with no
+  quiet flag, so it was skipped in favour of a plain `ping`.

@@ -510,12 +510,20 @@ class TestSequences(GameCase):
 
     def test_hardware_soft_limits(self):
         g = self.make()
-        g.hw.calibrate(0, open_us=1200, closed_us=1800)
         g.hw.pose([0, 1, 1], 0)
-        self.assertEqual(g.bridge.us[0], 1800)
-        self.assertEqual(g.bridge.us[1], 1000)  # uncalibrated default endpoints
+        self.assertEqual(g.bridge.us[0], 2500)   # 0 = closed = full travel
+        self.assertEqual(g.bridge.us[1], 500)    # 1 = open  = full travel
         with self.assertRaises(Exception):
             g.hw.pose([0, 1, 3], 0)
+
+    def test_raw_drive_us(self):
+        g = self.make()
+        g.hw.drive_us("index", 1500)
+        self.assertEqual(g.bridge.us[0], 1500)
+        self.assertIsNone(g.hw.fingers)          # raw position is not a known pose
+        for bad in (499, 2501):
+            with self.assertRaises(Exception):
+                g.hw.drive_us("index", bad)
 
     def test_legacy_four_value_poses(self):
         """[thumb, index, middle, ring+little] from the old hand: thumb dropped, middle follows the index."""
@@ -657,7 +665,7 @@ class TestMcpSmoke(unittest.TestCase):
 
     def test_every_93_game_and_hardware_tool_is_registered(self):
         names = {t.name for t in self.server.mcp._tool_manager.list_tools()}
-        wanted = """hand_servo hand_pose hand_relax calibrate_finger led_fill led_countdown fill_light voice_play
+        wanted = """hand_servo hand_pose hand_relax hand_drive_us led_fill led_countdown fill_light voice_play
             voice_record speak list_moves define_move delete_move perform_move define_sequence list_sequences
             play_sequence delete_sequence attach_sequence list_rules define_rule delete_rule load_ruleset
             register_player identify_player set_player_mode list_players play_round play_match get_score

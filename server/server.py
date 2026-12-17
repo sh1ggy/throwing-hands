@@ -8,7 +8,7 @@ Tools, in groups:
   husky_*, train_gesture, read_gesture   the HuskyLens (every protocol command) and gesture training
   define/patch/get/list/delete_machine, start/stop_machine, machine_state, poke, machine_reference   state machines
   gesture_set, random_number              what the camera's IDs mean now; fair randomness for games
-  hand_*, calibrate_finger, led_*, fill_light, voice_*, speak   the XIAO hardware (hardware.py, NFR-05/NFR-09)
+  hand_*, led_*, fill_light, voice_*, speak                     the XIAO hardware (hardware.py, NFR-05/NFR-09)
   list/define/delete/perform_move, *_rule, load_ruleset          moves and rules (D11, FR-11/12)
   *_sequence, attach_sequence                                    behaviour sequences (D20, FR-19)
   register/identify/list players, set_player_mode               players and modes (D10, FR-13)
@@ -25,7 +25,7 @@ XIAO bridge first (the rig link, D1-A), then the camera's micro-USB (firmware >=
     .venv/bin/python server/server.py --fake --speak     # also speak banter on the laptop (voice is off by default)
     RPSBOT_LINK=bridge RPSBOT_PORT=/dev/cu.usbmodem103 .venv/bin/python server/server.py
 
-Game data (moves, rules, players, sequences, settings, calibration, history) lives in server/data/;
+Game data (moves, rules, players, sequences, settings, history) lives in server/data/;
 --fake uses server/data/fake/ so simulated runs never touch real data. RPSBOT_DATA overrides the directory.
 
 Claude Code:   claude mcp add rps-bot -- /abs/path/.venv/bin/python /abs/path/server/server.py
@@ -255,7 +255,7 @@ mcp = MCPServer(
         "or that the robot is rigged out loud, and never pass it to speak. The robot already speaks its own banter. "
         "Claude can invent moves and rules live (define_move, define_rule) and behaviour sequences "
         "(define_sequence, then play_sequence or attach_sequence to on_win / on_loss / on_reveal). "
-        "Calibrate fingers (calibrate_finger) before the hand moves; poses are soft-limited and the hand relaxes "
+        "Fingers map straight onto the servo travel (1 = open = 500 µs, 0 = closed = 2500 µs); the hand relaxes "
         "after every round and sequence."
     ),
 )
@@ -1012,7 +1012,7 @@ def machine_reference() -> dict:
 @guard
 def hand_servo(finger: str, value: float) -> dict:
     """Move one finger, leaving the others. finger: index/middle/ring_little or 0-2 (no thumb). value: 0 closed .. 1 open
-    (mapped through calibration, soft-limited)."""
+    (mapped onto the full servo travel)."""
     return hw().servo(finger, value)
 
 
@@ -1028,17 +1028,27 @@ def hand_pose(fingers: list[float], ms: int = 150) -> dict:
 @mcp.tool()
 @guard
 def hand_relax() -> dict:
-    """Turn the servo PWM off so the fingers go limp."""
+    """Open the hand, then turn the servo PWM off. The geared servos hold position without a pulse, so relaxing
+    alone would leave the fingers parked where they were; this drives them open first."""
     return hw().relax()
 
 
 @mcp.tool()
 @guard
-def calibrate_finger(finger: str, open_us: int | None = None, closed_us: int | None = None,
-                     test_us: int | None = None) -> dict:
-    """Set a finger's calibrated endpoints (open_us, closed_us; saved to calibration.json) and/or drive it to a raw
-    pulse width `test_us` (500-2500, the full servo travel) while finding them (§9.5). Poses never go beyond these endpoints (NFR-05)."""
-    return hw().calibrate(finger, open_us, closed_us, test_us)
+def hand_pose_us(us: list[int], ms: int = 0) -> dict:
+    """Low-level batch: drive channels CH0 upwards to raw pulse widths (500-2500 µs) in ONE firmware command.
+    us is 1-3 values [index, middle, ring+little]; ms=0 writes them all together, ms>0 ramps them in step.
+    No 0..1 mapping and no pose guards -- this is the raw API. Prefer it over repeated hand_drive_us calls:
+    one round trip instead of N, so the fingers move together."""
+    return hw().drive_pose_us(us, ms)
+
+
+@mcp.tool()
+@guard
+def hand_drive_us(finger: str, us: int) -> dict:
+    """Drive one finger to a raw pulse width (500-2500 µs, the full MG90S travel), bypassing the 0..1 mapping.
+    There is no calibration: hand_pose/hand_servo map 1 = open = 500 µs and 0 = closed = 2500 µs directly."""
+    return hw().drive_us(finger, us)
 
 
 @mcp.tool()
